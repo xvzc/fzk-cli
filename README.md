@@ -157,6 +157,8 @@ frontmatter.required = ["title", "date", "tags", "source"]
 ```
 
 - `exclude` lists files that are not notes. Only their links are checked.
+- Paths in `exclude` and `[[override]]` are relative to the vault root, such as `daily/`.
+  A leading `/` or `./` is an error.
 - `file_names` is `"kebab-case"` or `"off"`, and `orphans` is `"warn"` or `"off"`.
 - Every field in `frontmatter.required` must be in `frontmatter.types`.
 - `tags.values` lists every allowed prefix. A list allows only its values,
