@@ -222,3 +222,9 @@ field passes the type check; `frontmatter.required` reports it instead.
 devenv shell -- cargo build
 devenv shell -- cargo nextest run
 ```
+
+The scale benchmark generates a temporary vault and times the release binary:
+
+```bash
+FZK_SCALE=100000 devenv shell -- cargo nextest run --release --run-ignored only --no-capture
+```
