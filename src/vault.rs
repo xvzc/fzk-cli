@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::output;
 use crate::parallel;
 use crate::text::nfc;
 
@@ -131,10 +132,10 @@ fn list_dir(root: &Path, dir: &str, dirs: &mut Vec<String>, files: &mut Vec<Stri
             continue;
         }
         let Some(path) = child_path(dir, &name) else {
-            eprintln!(
-                "warning: skipped {}: the name is not UTF-8",
+            output::print_warning(&format!(
+                "skipped {}: the name is not UTF-8",
                 item.path().display()
-            );
+            ));
             continue;
         };
         if file_type.is_dir() {

@@ -5,10 +5,7 @@ use std::ops::Range;
 mod compile;
 mod parse;
 
-// Temporary: step 5 uses these and removes both `allow` attributes.
-#[allow(unused_imports)]
-pub use compile::{Compiled, NameRef, compile};
-#[allow(unused_imports)]
+pub use compile::compile;
 pub use parse::parse;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
