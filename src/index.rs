@@ -444,8 +444,7 @@ fn insert(
     for (field, value) in parsed.items {
         statement.execute(params![id, field as i64, Value::from(value)])?;
     }
-    let mut statement =
-        conn.prepare_cached("INSERT INTO link (src, line, target, by_path) VALUES (?, ?, ?, ?)")?;
+    let mut statement = conn.prepare_cached(db::INSERT_LINK)?;
     for link in parsed.links {
         statement.execute(params![id, link.line, link.target, link.by_path])?;
     }
@@ -645,7 +644,8 @@ mod tests {
             &format!("SELECT {file_columns} FROM file"),
             "SELECT path, field, value, typeof(value)
              FROM list_item LEFT JOIN file ON file.id = note",
-            "SELECT path, line, target, by_path FROM link LEFT JOIN file ON file.id = src",
+            "SELECT path, line, target, by_path, from_other_note
+             FROM link LEFT JOIN file ON file.id = src",
             "SELECT path, line, field, message FROM problem LEFT JOIN file ON file.id = note",
             "SELECT * FROM meta WHERE key <> 'refreshed_at'",
             "SELECT name, sql FROM sqlite_schema",
@@ -702,7 +702,7 @@ mod tests {
             &nfd_note,
             &format!(
                 "---\ntitle: {NFD_NAME}\ndate: 2017\ntags: [b, a, b]\ncount: 1.5\n---\n\
-                 [[{NFC_NAME}]]\n[x](sub/Read%20me.md)\n"
+                 [[{NFC_NAME}]]\n[x](sub/Read%20me.md)\n[[bad]]\n"
             ),
             OLD,
         );
@@ -754,12 +754,14 @@ mod tests {
         assert_eq!(
             rows(
                 &conn,
-                "SELECT key, line, target, by_path FROM link JOIN file ON id = src"
+                "SELECT key, line, target, by_path, from_other_note
+                 FROM link JOIN file ON id = src"
             ),
             [
-                "Read me|4|bad|0".to_string(),
-                format!("{NFC_NAME}|7|{NFC_NAME}|0"),
-                format!("{NFC_NAME}|8|sub/Read me.md|1"),
+                "Read me|4|bad|0|0".to_string(),
+                format!("{NFC_NAME}|7|{NFC_NAME}|0|0"),
+                format!("{NFC_NAME}|8|sub/Read me.md|1|0"),
+                format!("{NFC_NAME}|9|bad|0|1"),
             ]
         );
         assert_eq!(

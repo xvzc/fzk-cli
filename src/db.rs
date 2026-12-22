@@ -28,12 +28,16 @@ pub const BROKEN_LINK: &str = "\
 /// Whether note `n` has no wikilinks to or from other notes.
 pub const ORPHAN: &str = "\
 (n.id NOT IN (SELECT l.src FROM link l
-     JOIN file s ON s.id = l.src
      JOIN file t ON t.key = l.target AND t.kind = 0
-     WHERE l.by_path = 0 AND s.key <> l.target)
- AND n.key NOT IN (SELECT l.target FROM link l
-     JOIN file s ON s.id = l.src AND s.kind = 0
-     WHERE l.by_path = 0 AND s.key <> l.target))";
+     WHERE l.from_other_note = 1)
+ AND n.key NOT IN (SELECT l.target FROM link l WHERE l.from_other_note = 1))";
+
+/// Adds a link of the file with id `?1`, which must already be in `file`: its line `?2`,
+/// target `?3`, and `by_path` `?4`. Every insert into `link` must use this, because it is the
+/// only place that computes `from_other_note`.
+pub const INSERT_LINK: &str = "\
+INSERT INTO link (src, line, target, by_path, from_other_note)
+SELECT s.id, ?2, ?3, ?4, ?4 = 0 AND s.kind = 0 AND s.key <> ?3 FROM file s WHERE s.id = ?1";
 
 pub fn index_path(root: &Path) -> PathBuf {
     root.join(".fzk").join("index.db")
@@ -142,7 +146,9 @@ pub fn mark_current(conn: &Connection, config: &Config) -> Result<()> {
 }
 
 /// Creates the tables in a database that has none. Column `f<i>` of `file` holds the field
-/// at position `i` in `Config::fields`.
+/// at position `i` in `Config::fields`. `from_other_note` of `link` is 1 for a wikilink from a
+/// note to a name other than its own, and saves `ORPHAN` a read of the wide `file` row of
+/// every link.
 pub fn create_tables(conn: &Connection, config: &Config) -> Result<()> {
     let field_columns: String = config
         .fields
@@ -166,10 +172,11 @@ CREATE TABLE file (
 );
 CREATE TABLE list_item (note INTEGER NOT NULL, field INTEGER NOT NULL, value NOT NULL);
 CREATE TABLE link (
-  src     INTEGER NOT NULL,
-  line    INTEGER NOT NULL,
-  target  TEXT NOT NULL,
-  by_path INTEGER NOT NULL
+  src             INTEGER NOT NULL,
+  line            INTEGER NOT NULL,
+  target          TEXT NOT NULL,
+  by_path         INTEGER NOT NULL,
+  from_other_note INTEGER NOT NULL
 );
 CREATE TABLE problem (
   note    INTEGER NOT NULL,
@@ -200,7 +207,7 @@ CREATE INDEX file_key       ON file(key, kind);
 CREATE INDEX file_path      ON file(path_nfc);
 CREATE INDEX list_by_value  ON list_item(field, value, note);
 CREATE INDEX list_by_note   ON list_item(note);
-CREATE INDEX link_by_target ON link(target, by_path, src);
+CREATE INDEX link_by_target ON link(target, by_path, src, from_other_note);
 CREATE INDEX link_by_src    ON link(src);
 CREATE INDEX problem_note   ON problem(note);",
     )?;
@@ -303,14 +310,13 @@ mod tests {
     }
 
     fn add_link(conn: &Connection, src_path: &str, target: &str, by_path: bool) {
-        let added = conn
-            .execute(
-                "INSERT INTO link (src, line, target, by_path)
-                 SELECT id, 1, ?2, ?3 FROM file WHERE path = ?1",
-                params![src_path, target, by_path],
-            )
+        let src: i64 = conn
+            .query_row("SELECT id FROM file WHERE path = ?", [src_path], |row| {
+                row.get(0)
+            })
             .unwrap();
-        assert_eq!(added, 1, "{src_path}");
+        conn.execute(INSERT_LINK, params![src, 1, target, by_path])
+            .unwrap();
     }
 
     fn orphans(conn: &Connection) -> Vec<String> {
@@ -680,6 +686,19 @@ mod tests {
         })
     }
 
+    /// Whether a table other than `n` is read without a covering index, such as the source
+    /// row of every link.
+    fn reads_rows_of_other_tables(plan: &[PlanStep]) -> bool {
+        plan.iter().any(|step| {
+            let table = step
+                .detail
+                .strip_prefix("SCAN ")
+                .or_else(|| step.detail.strip_prefix("SEARCH "))
+                .and_then(|rest| rest.split(' ').next());
+            table.is_some_and(|table| table != "n") && !step.detail.contains("COVERING INDEX")
+        })
+    }
+
     #[test]
     fn query_plans_never_scan_links_or_items_once_per_note() {
         let conn = memory_index("");
@@ -733,6 +752,9 @@ mod tests {
                 println!("  {} <- {}: {}", step.parent, step.id, step.detail);
             }
             assert!(!repeats_a_scan(&plan), "{name}");
+            if name.contains("orphan") {
+                assert!(!reads_rows_of_other_tables(&plan), "{name}");
+            }
         }
     }
 
@@ -747,6 +769,20 @@ mod tests {
             assert!(repeats_a_scan(&query_plan(&conn, sql)), "{sql}");
         }
         assert!(!repeats_a_scan(&query_plan(&conn, "SELECT 1 FROM link")));
+    }
+
+    #[test]
+    fn plan_check_detects_source_lookups() {
+        let conn = memory_index("");
+        let filter = |subquery: &str| {
+            let sql = format!("SELECT 1 FROM file n WHERE n.key NOT IN ({subquery})");
+            reads_rows_of_other_tables(&query_plan(&conn, &sql))
+        };
+        assert!(filter(
+            "SELECT l.target FROM link l JOIN file s ON s.id = l.src WHERE s.kind = 0"
+        ));
+        assert!(filter("SELECT l.target FROM link l WHERE l.line = 1"));
+        assert!(!filter("SELECT l.target FROM link l WHERE l.by_path = 0"));
     }
 
     // Opening

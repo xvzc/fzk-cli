@@ -661,7 +661,7 @@ mod tests {
     use rusqlite::params_from_iter;
 
     use super::*;
-    use crate::db::{create_indexes, create_tables};
+    use crate::db::{INSERT_LINK, create_indexes, create_tables};
     use crate::error::Error;
     use crate::query::parse;
     use crate::text::nfc;
@@ -755,10 +755,7 @@ mod tests {
 
         fn link(&self, src: i64, target: &str, by_path: bool) {
             self.conn
-                .execute(
-                    "INSERT INTO link (src, line, target, by_path) VALUES (?, 1, ?, ?)",
-                    params![src, target, by_path],
-                )
+                .execute(INSERT_LINK, params![src, 1, target, by_path])
                 .unwrap();
         }
 

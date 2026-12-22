@@ -412,15 +412,15 @@ mod tests {
         }
 
         fn link(&self, src: &str, line: u32, target: &str, by_path: bool) {
-            let added = self
+            let src: i64 = self
                 .conn
-                .execute(
-                    "INSERT INTO link (src, line, target, by_path)
-                     SELECT id, ?2, ?3, ?4 FROM file WHERE path = ?1",
-                    params![src, line, target, by_path],
-                )
+                .query_row("SELECT id FROM file WHERE path = ?", [src], |row| {
+                    row.get(0)
+                })
                 .unwrap();
-            assert_eq!(added, 1, "{src}");
+            self.conn
+                .execute(db::INSERT_LINK, params![src, line, target, by_path])
+                .unwrap();
         }
 
         fn problem(&self, path: &str, line: u32, field: Option<&str>, message: &str) {
