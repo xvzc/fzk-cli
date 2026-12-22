@@ -1,0 +1,4 @@
+/target/
+.devenv/
+.devenv.flake.nix
+devenv.local.nix

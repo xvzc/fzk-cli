@@ -1,0 +1,12 @@
+[package]
+name = "fzk-cli"
+version = "0.1.0"
+edition = "2024"
+description = "Fast index and checks for a Markdown Zettelkasten vault"
+publish = false
+
+[[bin]]
+name = "fzk"
+path = "src/main.rs"
+
+[dependencies]
