@@ -32,23 +32,24 @@ pub struct Stats {
 
 /// Opens the index with `db::open` and returns the connection for further reads.
 ///
-/// `force` rebuilds the index even when it is current. Only then, `SQLITE_CORRUPT` or
-/// `SQLITE_NOTADB` from any step, including opening, deletes `index.db`, `index.db-wal`,
-/// and `index.db-shm`, and the refresh is retried once.
+/// `force` rebuilds the index even when it is current. Only then, an error that a damaged
+/// file can cause, from any step including opening, deletes `index.db`, `index.db-wal`, and
+/// `index.db-shm`, and the refresh is retried once.
 ///
 /// Known limit: these deletions are not atomic. A process that opens the index between two
 /// of them can damage the new index, and another `force` run repairs it.
 pub fn refresh(root: &Path, config: &Config, force: bool) -> Result<(Connection, Stats)> {
     match open_and_update(root, config, force) {
-        Err(error) if is_damage(&error) => {
-            if !force {
-                return Err(Error::Index(format!(
-                    "the index at {} is damaged; run `fzk index --force` to rebuild it",
-                    db::index_path(root).display()
-                )));
-            }
+        Err(error) if force && can_be_damage(&error) => {
             delete_index(root)?;
             open_and_update(root, config, force)
+        }
+        // A full disk is far more likely than a damaged header that looks like one.
+        Err(error) if can_be_damage(&error) && sqlite_code(&error) != Some(ErrorCode::DiskFull) => {
+            Err(Error::Index(format!(
+                "the index at {} is damaged or not usable: {error}; run `fzk index --force` to rebuild it",
+                db::index_path(root).display()
+            )))
         }
         result => result,
     }
@@ -68,10 +69,19 @@ pub fn age(conn: &Connection) -> Result<Duration> {
         .unwrap_or_default())
 }
 
-fn is_damage(error: &Error) -> bool {
+/// Whether a damaged index file can cause `error`. Some damaged header fields make SQLite
+/// report a read-only file, a full disk, or a generic error (`Unknown`) instead of damage.
+/// Those can also have other causes, but the index is a cache, so replacing it is safe.
+fn can_be_damage(error: &Error) -> bool {
     matches!(
         sqlite_code(error),
-        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+        Some(
+            ErrorCode::DatabaseCorrupt
+                | ErrorCode::NotADatabase
+                | ErrorCode::ReadOnly
+                | ErrorCode::DiskFull
+                | ErrorCode::Unknown
+        )
     )
 }
 
