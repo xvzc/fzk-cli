@@ -28,6 +28,10 @@ pub struct Entry {
     pub path: String,
     pub kind: Kind,
     pub mtime_ns: i64,
+    /// The time of the last change to the content or metadata, which programs cannot set. It
+    /// reveals an edit that keeps the size and restores the modification time. Always 0 where
+    /// the standard library does not provide it, such as on Windows.
+    pub ctime_ns: i64,
     pub size: i64,
 }
 
@@ -167,6 +171,7 @@ fn stat_file(root: &Path, path: &str, exclude: &BTreeSet<String>) -> Result<Opti
             path: path.to_string(),
             kind: kind_of(path, exclude),
             mtime_ns: unix_ns(modified),
+            ctime_ns: ctime_ns(&metadata),
             size: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
         })),
         Err(error) if has_vanished(&error) => Ok(None),
@@ -175,6 +180,21 @@ fn stat_file(root: &Path, path: &str, exclude: &BTreeSet<String>) -> Result<Opti
             source,
         }),
     }
+}
+
+#[cfg(unix)]
+fn ctime_ns(metadata: &Metadata) -> i64 {
+    use std::os::unix::fs::MetadataExt;
+
+    metadata
+        .ctime()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(metadata.ctime_nsec())
+}
+
+#[cfg(not(unix))]
+fn ctime_ns(_metadata: &Metadata) -> i64 {
+    0
 }
 
 fn kind_of(path: &str, exclude: &BTreeSet<String>) -> Kind {
@@ -439,6 +459,20 @@ mod tests {
         let scan = walk(vault.path(), &BTreeSet::new()).unwrap();
         let times: Vec<i64> = scan.entries.iter().map(|entry| entry.mtime_ns).collect();
         assert_eq!(times, [10_000_000_250, -10_000_000_250]);
+    }
+
+    #[test]
+    fn walk_reports_the_change_time() {
+        let vault = TempDir::new();
+        // File systems can take the time from a clock that is a few milliseconds behind.
+        let before = unix_ns(SystemTime::now() - Duration::from_secs(1));
+        let path = vault.file("a.md", "");
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(UNIX_EPOCH).unwrap();
+        let scan = walk(vault.path(), &BTreeSet::new()).unwrap();
+        let after = unix_ns(SystemTime::now() + Duration::from_secs(1));
+        assert_eq!(scan.entries[0].mtime_ns, 0);
+        assert!((before..=after).contains(&scan.entries[0].ctime_ns));
     }
 
     #[test]

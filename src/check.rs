@@ -392,8 +392,8 @@ mod tests {
             let key = name.strip_suffix(".md").unwrap_or(name);
             self.conn
                 .execute(
-                    "INSERT INTO file (path, mtime_ns, size, recheck, kind, key, path_nfc, fm)
-                     VALUES (?1, 0, 0, 0, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO file (path, mtime_ns, ctime_ns, size, recheck, kind, key, path_nfc, fm)
+                     VALUES (?1, 0, 0, 0, 0, ?2, ?3, ?4, ?5)",
                     params![path, kind as i64, key, path_nfc, fm],
                 )
                 .unwrap();

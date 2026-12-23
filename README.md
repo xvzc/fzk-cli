@@ -198,8 +198,11 @@ field passes the type check; `frontmatter.required` reports it instead.
 - Wikilinks resolve by file name only, since file names are unique in the vault. Each
   link is one indexed lookup by name, so a full index does not compare every link with
   every note.
-- Change detection compares each file's modification time and size with the index.
-  No daemon runs in the background. `fzk list` and `fzk tags` refresh the index first
+- Change detection compares each file's size, modification time, and change time (ctime)
+  with the index. Programs can restore the modification time after an edit, but not the
+  change time. On Windows, `fzk` does not read the change time, so it misses an edit that
+  keeps both the size and the modification time; `fzk index --force` picks it up. No
+  daemon runs in the background. `fzk list` and `fzk tags` refresh the index first
   unless `--no-refresh` is given. `fzk check` always refreshes it.
 - Files are parsed in parallel.
 - The index is a SQLite database at `.fzk/index.db` in the vault root. It is a cache: it

@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::field::{FieldType, Scalar};
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(60);
 const WAL_RETRY_LIMIT: Duration = Duration::from_secs(5);
@@ -163,6 +163,7 @@ CREATE TABLE file (
   id       INTEGER PRIMARY KEY,
   path     TEXT NOT NULL,
   mtime_ns INTEGER NOT NULL,
+  ctime_ns INTEGER NOT NULL,
   size     INTEGER NOT NULL,
   recheck  INTEGER NOT NULL,
   kind     INTEGER NOT NULL,
@@ -302,8 +303,8 @@ mod tests {
     fn add_file(conn: &Connection, path: &str, kind: Kind) {
         let name = path.rsplit('/').next().unwrap();
         conn.execute(
-            "INSERT INTO file (path, mtime_ns, size, recheck, kind, key, path_nfc)
-             VALUES (?1, 0, 0, 0, ?2, ?3, ?1)",
+            "INSERT INTO file (path, mtime_ns, ctime_ns, size, recheck, kind, key, path_nfc)
+             VALUES (?1, 0, 0, 0, 0, ?2, ?3, ?1)",
             params![path, kind as i64, name.strip_suffix(".md").unwrap_or(name)],
         )
         .unwrap();
@@ -337,10 +338,11 @@ mod tests {
 
     #[test]
     fn file_has_one_column_per_field() {
-        const FIXED: [&str; 9] = [
+        const FIXED: [&str; 10] = [
             "id INTEGER",
             "path TEXT",
             "mtime_ns INTEGER",
+            "ctime_ns INTEGER",
             "size INTEGER",
             "recheck INTEGER",
             "kind INTEGER",
@@ -429,8 +431,8 @@ mod tests {
                 FieldType::One(scalar) => (
                     scalar,
                     format!(
-                        "INSERT INTO file (path, mtime_ns, size, recheck, kind, key, path_nfc, \
-                         f{index}) VALUES ('', 0, 0, 0, 0, '', '', ?)"
+                        "INSERT INTO file (path, mtime_ns, ctime_ns, size, recheck, kind, key, path_nfc, \
+                         f{index}) VALUES ('', 0, 0, 0, 0, 0, '', '', ?)"
                     ),
                     format!("SELECT f{index} FROM file WHERE id = ?"),
                 ),

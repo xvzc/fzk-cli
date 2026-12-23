@@ -241,7 +241,7 @@ impl<'a> Plan<'a> {
             files: Vec::new(),
         };
         let mut statement =
-            conn.prepare("SELECT id, path, kind, mtime_ns, size, recheck FROM file")?;
+            conn.prepare("SELECT id, path, kind, mtime_ns, ctime_ns, size, recheck FROM file")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let path = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
@@ -251,8 +251,9 @@ impl<'a> Plan<'a> {
                 // Only the name of an attachment matters.
                 let is_same_content = entry.kind == Kind::Attachment
                     || (row.get::<_, i64>(3)? == entry.mtime_ns
-                        && row.get::<_, i64>(4)? == entry.size
-                        && !row.get::<_, bool>(5)?);
+                        && row.get::<_, i64>(4)? == entry.ctime_ns
+                        && row.get::<_, i64>(5)? == entry.size
+                        && !row.get::<_, bool>(6)?);
                 if is_same_kind && is_same_content {
                     continue;
                 }
@@ -401,8 +402,8 @@ fn insert_file_sql(config: &Config) -> String {
         .collect();
     let field_values = ", ?".repeat(config.fields.len());
     format!(
-        "INSERT INTO file (path, mtime_ns, size, recheck, kind, key, path_nfc, fm{field_columns}) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?{field_values})"
+        "INSERT INTO file (path, mtime_ns, ctime_ns, size, recheck, kind, key, path_nfc, fm{field_columns}) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?{field_values})"
     )
 }
 
@@ -414,12 +415,13 @@ fn insert(
     parsed: ParsedFile,
 ) -> Result<()> {
     let path_nfc = nfc(&entry.path);
-    // Changes to an attachment are not tracked, so its time and size would become outdated.
-    let (mtime_ns, size, recheck) = if entry.kind == Kind::Attachment {
-        (0, 0, false)
+    // Changes to an attachment are not tracked, so its times and size would become outdated.
+    let (mtime_ns, ctime_ns, size, recheck) = if entry.kind == Kind::Attachment {
+        (0, 0, 0, false)
     } else {
         (
             entry.mtime_ns,
+            entry.ctime_ns,
             entry.size,
             is_racy(entry.mtime_ns, started_ns),
         )
@@ -427,13 +429,14 @@ fn insert(
     let mut statement = conn.prepare_cached(insert_file)?;
     statement.raw_bind_parameter(1, &entry.path)?;
     statement.raw_bind_parameter(2, mtime_ns)?;
-    statement.raw_bind_parameter(3, size)?;
-    statement.raw_bind_parameter(4, recheck)?;
-    statement.raw_bind_parameter(5, entry.kind as i64)?;
-    statement.raw_bind_parameter(6, key_of(&path_nfc))?;
-    statement.raw_bind_parameter(7, &path_nfc)?;
-    statement.raw_bind_parameter(8, parsed.fm_json)?;
-    for (index, column) in (9..).zip(parsed.columns) {
+    statement.raw_bind_parameter(3, ctime_ns)?;
+    statement.raw_bind_parameter(4, size)?;
+    statement.raw_bind_parameter(5, recheck)?;
+    statement.raw_bind_parameter(6, entry.kind as i64)?;
+    statement.raw_bind_parameter(7, key_of(&path_nfc))?;
+    statement.raw_bind_parameter(8, &path_nfc)?;
+    statement.raw_bind_parameter(9, parsed.fm_json)?;
+    for (index, column) in (10..).zip(parsed.columns) {
         statement.raw_bind_parameter(index, column.map(Value::from))?;
     }
     statement.raw_execute()?;
@@ -456,7 +459,9 @@ fn insert(
     Ok(())
 }
 
-/// Whether a later edit could leave the same modification time as the one in the scan.
+/// Whether a later edit could leave the same modification time as the one in the scan. The
+/// change time is not considered: it matters only when a program restores the modification
+/// time, and that would also have to happen within one clock step of the file system.
 fn is_racy(mtime_ns: i64, started_ns: i64) -> bool {
     mtime_ns >= started_ns - RACY_WINDOW_NS
 }
@@ -470,7 +475,7 @@ fn key_of(path_nfc: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use std::fs::{File, Permissions};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Barrier, mpsc};
@@ -714,32 +719,37 @@ mod tests {
         assert_eq!(stats, self::stats(4, 0, true));
 
         let mtime = OLD.as_nanos();
-        let size = |path: &str| fs::metadata(vault.0.join(path)).unwrap().len();
+        let ctime_and_size = |path: &str| {
+            let metadata = fs::metadata(vault.0.join(path)).unwrap();
+            let ctime = metadata.ctime() * NS_PER_SECOND + metadata.ctime_nsec();
+            format!("{ctime}|{}", metadata.len())
+        };
         let mut files = [
             format!(
                 "{nfd_note}|{mtime}|{}|0|0|{NFC_NAME}|{NFC_NAME}.md|{}|1.5|2017|3|{NFC_NAME}",
-                size(&nfd_note),
+                ctime_and_size(&nfd_note),
                 format_args!(
                     r#"{{"count":1.5,"date":"2017","tags":["b","a","b"],"title":"{NFC_NAME}"}}"#
                 ),
             ),
             format!(
-                "{nfd_image}|0|0|0|2|{NFC_NAME}.png|img/{NFC_NAME}.png|NULL|NULL|NULL|NULL|NULL"
+                "{nfd_image}|0|0|0|0|2|{NFC_NAME}.png|img/{NFC_NAME}.png|NULL|NULL|NULL|NULL|NULL"
             ),
             format!(
                 "sub/Read me.md|{mtime}|{}|0|1|Read me|sub/Read me.md|NULL|NULL|NULL|NULL|NULL",
-                size("sub/Read me.md")
+                ctime_and_size("sub/Read me.md")
             ),
             format!(
                 "sub/bad.md|{mtime}|{}|0|0|bad|sub/bad.md|{{}}|NULL|NULL|NULL|NULL",
-                size("sub/bad.md")
+                ctime_and_size("sub/bad.md")
             ),
         ];
         files.sort_unstable();
         assert_eq!(
             rows(
                 &conn,
-                "SELECT path, mtime_ns, size, recheck, kind, key, path_nfc, fm, f0, f1, f2, f3
+                "SELECT path, mtime_ns, ctime_ns, size, recheck, kind, key, path_nfc, fm,
+                        f0, f1, f2, f3
                  FROM file"
             ),
             files
@@ -925,6 +935,35 @@ mod tests {
 
         set_refreshed_at_to(&vault, now + 3600);
         assert_eq!(age(&conn).unwrap(), Duration::ZERO);
+    }
+
+    // Change time
+
+    #[test]
+    fn same_size_edit_with_a_restored_time_is_found() {
+        let vault = TempVault::sample();
+        vault.write_at("notes/a.md", "[[b]]", OLD);
+        let (conn, _) = vault.refresh(CONFIG);
+        assert_eq!(rechecked(&conn), [""; 0]);
+
+        vault.write_at("notes/a.md", "[[c]]", OLD);
+        let (conn, stats) = vault.refresh(CONFIG);
+        assert_eq!(stats, self::stats(1, 0, false));
+        vault.assert_like_fresh(&conn, CONFIG, "restored time");
+        assert_eq!(vault.refresh(CONFIG).1, NOTHING_CHANGED);
+    }
+
+    #[test]
+    fn metadata_change_reads_a_note_once_but_not_an_attachment() {
+        let vault = TempVault::sample();
+        vault.refresh(CONFIG);
+        for path in ["notes/a.md", "img/pic.png"] {
+            fs::set_permissions(vault.0.join(path), Permissions::from_mode(0o600)).unwrap();
+        }
+        let (conn, stats) = vault.refresh(CONFIG);
+        assert_eq!(stats, self::stats(1, 0, false));
+        vault.assert_like_fresh(&conn, CONFIG, "new permissions");
+        assert_eq!(vault.refresh(CONFIG).1, NOTHING_CHANGED);
     }
 
     // Racy files
