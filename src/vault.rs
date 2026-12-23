@@ -4,13 +4,14 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::io;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::output;
-use crate::parallel;
+use crate::parallel::{self, Worker};
 use crate::text::nfc;
 
 /// The numbers are the values of the `file.kind` column.
@@ -69,21 +70,12 @@ pub fn find_root(cwd: &Path) -> Result<PathBuf> {
 
 /// Lists the files of the vault, sorted by path.
 pub fn scan(root: &Path, config: &Config) -> Result<Scan> {
-    walk(root, &config.exclude)
-}
-
-fn walk(root: &Path, exclude: &BTreeSet<String>) -> Result<Scan> {
     let started_ns = unix_ns(SystemTime::now());
-    let paths = list_files(root)?;
-    let mut entries = Vec::with_capacity(paths.len());
-    parallel::for_each(
-        &paths,
-        |path| stat_file(root, path, exclude),
-        |entry| {
-            entries.extend(entry?);
-            Ok(())
-        },
-    )?;
+    let mut entries = Vec::new();
+    for_each_file(root, config, Ok, |entry| {
+        entries.push(entry);
+        Ok(())
+    })?;
     entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(Scan {
         started_ns,
@@ -91,18 +83,63 @@ fn walk(root: &Path, exclude: &BTreeSet<String>) -> Result<Scan> {
     })
 }
 
-/// The relative paths of the regular files that are not hidden, in no fixed order.
-fn list_files(root: &Path) -> Result<Vec<String>> {
-    let mut files = Vec::new();
-    let mut pending_dirs = vec![String::new()];
-    while let Some(dir) = pending_dirs.pop() {
-        list_dir(root, &dir, &mut pending_dirs, &mut files)?;
-    }
-    Ok(files)
+/// Files per job. A larger folder is split, so that one folder with most of the notes does
+/// not keep a single worker busy.
+const FILES_PER_JOB: usize = 1000;
+
+enum Job {
+    ListDir(String),
+    Visit(Vec<String>),
 }
 
-/// Adds the content of `dir`, which is relative to `root`, to `dirs` and `files`.
-fn list_dir(root: &Path, dir: &str, dirs: &mut Vec<String>, files: &mut Vec<String>) -> Result<()> {
+/// Runs `visit` on worker threads for each file of the vault, and `sink` on the calling
+/// thread with the results, both in no fixed order.
+///
+/// Each file is visited soon after its folder is listed. In a vault with more files than the
+/// file system caches, a separate pass over all files would load their metadata again.
+pub fn for_each_file<R: Send>(
+    root: &Path,
+    config: &Config,
+    visit: impl Fn(Entry) -> Result<R> + Sync,
+    sink: impl FnMut(R) -> Result<()>,
+) -> Result<()> {
+    let run = |job, worker: &Worker<Job, R>| {
+        let files = match job {
+            Job::Visit(files) => files,
+            Job::ListDir(dir) => {
+                let mut files = Vec::new();
+                list_dir(root, &dir, |item| match item {
+                    Item::Dir(path) => worker.add(Job::ListDir(path)),
+                    Item::File(path) => {
+                        files.push(path);
+                        if files.len() == FILES_PER_JOB {
+                            worker.add(Job::Visit(mem::take(&mut files)));
+                        }
+                    }
+                })?;
+                files
+            }
+        };
+        for path in files {
+            if let Some(entry) = stat_file(root, path, &config.exclude)?
+                && !worker.send(visit(entry)?)
+            {
+                break;
+            }
+        }
+        Ok(())
+    };
+    parallel::run_jobs(Job::ListDir(String::new()), run, sink)
+}
+
+/// A path relative to the vault root.
+enum Item {
+    Dir(String),
+    File(String),
+}
+
+/// Calls `found` for each folder and regular file in `dir` that is not hidden.
+fn list_dir(root: &Path, dir: &str, mut found: impl FnMut(Item)) -> Result<()> {
     // Joining an empty path would add a trailing slash to error messages.
     let dir_path = if dir.is_empty() {
         root.to_path_buf()
@@ -143,9 +180,9 @@ fn list_dir(root: &Path, dir: &str, dirs: &mut Vec<String>, files: &mut Vec<Stri
             continue;
         };
         if file_type.is_dir() {
-            dirs.push(path);
+            found(Item::Dir(path));
         } else {
-            files.push(path);
+            found(Item::File(path));
         }
     }
     Ok(())
@@ -162,14 +199,14 @@ fn child_path(dir: &str, name: &OsStr) -> Option<String> {
 }
 
 /// `None` when `path` is no longer a regular file.
-fn stat_file(root: &Path, path: &str, exclude: &BTreeSet<String>) -> Result<Option<Entry>> {
-    let full_path = root.join(path);
+fn stat_file(root: &Path, path: String, exclude: &BTreeSet<String>) -> Result<Option<Entry>> {
+    let full_path = root.join(&path);
     let stated =
         fs::symlink_metadata(&full_path).and_then(|metadata| Ok((metadata.modified()?, metadata)));
     match stated {
         Ok((modified, metadata)) => Ok(Metadata::is_file(&metadata).then(|| Entry {
-            path: path.to_string(),
-            kind: kind_of(path, exclude),
+            kind: kind_of(&path, exclude),
+            path,
             mtime_ns: unix_ns(modified),
             ctime_ns: ctime_ns(&metadata),
             size: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
@@ -295,6 +332,12 @@ mod tests {
         }
     }
 
+    fn walk(root: &Path, exclude: &BTreeSet<String>) -> Result<Scan> {
+        let mut config = Config::parse("").unwrap();
+        config.exclude = exclude.clone();
+        scan(root, &config)
+    }
+
     fn excluding(paths: &[&str]) -> BTreeSet<String> {
         paths.iter().map(|path| path.to_string()).collect()
     }
@@ -391,6 +434,23 @@ mod tests {
         let found = paths(&vault);
         assert_eq!(found.len(), 3000);
         assert!(found.is_sorted());
+    }
+
+    #[test]
+    fn walk_splits_large_folders_without_losing_files() {
+        for count in [
+            FILES_PER_JOB - 1,
+            FILES_PER_JOB,
+            FILES_PER_JOB + 1,
+            2 * FILES_PER_JOB + 7,
+        ] {
+            let vault = TempDir::new();
+            let expected: Vec<String> = (0..count).map(|i| format!("{i:04}.md")).collect();
+            for name in &expected {
+                vault.file(name, "");
+            }
+            assert_eq!(paths(&vault), expected);
+        }
     }
 
     #[test]
@@ -529,13 +589,14 @@ mod tests {
         vault.dir("now-a-directory.md");
         let exclude = BTreeSet::new();
         for path in ["gone.md", "file.md/below.md", "now-a-directory.md"] {
-            assert_eq!(stat_file(vault.path(), path, &exclude).unwrap(), None);
+            assert_eq!(
+                stat_file(vault.path(), path.to_string(), &exclude).unwrap(),
+                None
+            );
         }
-        let (mut dirs, mut files) = (Vec::new(), Vec::new());
         for dir in ["gone", "file.md"] {
-            list_dir(vault.path(), dir, &mut dirs, &mut files).unwrap();
+            list_dir(vault.path(), dir, |_| panic!("{dir} has no items")).unwrap();
         }
-        assert!(dirs.is_empty() && files.is_empty());
     }
 
     #[test]
