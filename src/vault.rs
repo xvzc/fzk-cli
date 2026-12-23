@@ -70,7 +70,7 @@ pub fn find_root(cwd: &Path) -> Result<PathBuf> {
 
 /// Lists the files of the vault, sorted by path.
 pub fn scan(root: &Path, config: &Config) -> Result<Scan> {
-    let started_ns = unix_ns(SystemTime::now());
+    let started_ns = now_ns();
     let mut entries = Vec::new();
     for_each_file(root, config, Ok, |entry| {
         entries.push(entry);
@@ -250,6 +250,11 @@ fn has_vanished(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
     )
+}
+
+/// The current Unix time.
+pub fn now_ns() -> i64 {
+    unix_ns(SystemTime::now())
 }
 
 /// Nanoseconds from the Unix epoch, negative before 1970. Saturates outside the range of

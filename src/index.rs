@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value;
-use rusqlite::{Connection, ErrorCode, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior, params};
 
 use crate::config::Config;
 use crate::db;
@@ -111,9 +111,79 @@ fn delete_index(root: &Path) -> Result<()> {
 
 fn open_and_update(root: &Path, config: &Config, force: bool) -> Result<(Connection, Stats)> {
     let mut conn = db::open(root)?;
-    let walk = Walk::start(&conn, root, config)?;
-    let stats = update(&mut conn, root, config, force, walk)?;
+    let stats = match rebuild_if_needed(&mut conn, root, config, force)? {
+        Some(stats) => stats,
+        None => {
+            let walk = Walk::start(&conn, root, config)?;
+            update(&mut conn, root, config, walk)?
+        }
+    };
     Ok((conn, stats))
+}
+
+fn rebuild_if_needed(
+    conn: &mut Connection,
+    root: &Path,
+    config: &Config,
+    force: bool,
+) -> Result<Option<Stats>> {
+    // Each check uses one transaction, so that a rebuild by another process cannot come in
+    // between its queries.
+    if !force && has_current_tables(&*conn.transaction()?, config)? {
+        return Ok(None);
+    }
+    let transaction = write_transaction(conn)?;
+    // Another process may have built the index while this one waited for the lock.
+    if !force && has_current_tables(&transaction, config)? {
+        return Ok(None);
+    }
+    let stats = rebuild(&transaction, root, config)?;
+    transaction.commit()?;
+    Ok(Some(stats))
+}
+
+fn write_transaction(conn: &mut Connection) -> Result<Transaction<'_>> {
+    conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| match error.sqlite_error_code() {
+            Some(ErrorCode::DatabaseBusy) => {
+                Error::Index("another fzk process is updating the index".to_string())
+            }
+            _ => Error::Sql(error),
+        })
+}
+
+/// Reads each file right after its folder is listed, which is much faster for a large vault
+/// than a scan and then a second pass over the files. Must run in a write transaction, which
+/// the caller commits only on success.
+fn rebuild(conn: &Connection, root: &Path, config: &Config) -> Result<Stats> {
+    drop_tables(conn)?;
+    db::create_tables(conn, config)?;
+    let insert_file = insert_file_sql(config);
+    let started_ns = vault::now_ns();
+    let mut changed = 0;
+    vault::for_each_file(
+        root,
+        config,
+        |entry| {
+            let parsed = read_file(root, config, &entry)?;
+            Ok((entry, parsed))
+        },
+        |(entry, parsed)| {
+            if let Some(parsed) = parsed {
+                insert(conn, &insert_file, &entry, started_ns, parsed)?;
+                changed += 1;
+            }
+            Ok(())
+        },
+    )?;
+    db::create_indexes(conn)?;
+    db::mark_current(conn, config)?;
+    set_refreshed_at(conn, started_ns)?;
+    Ok(Stats {
+        changed,
+        removed: 0,
+        rebuilt: true,
+    })
 }
 
 /// A scan, and the state of the index before it.
@@ -137,19 +207,17 @@ fn data_version(conn: &Connection) -> Result<i64> {
     Ok(conn.pragma_query_value(None, "data_version", |row| row.get(0))?)
 }
 
-fn update(
-    conn: &mut Connection,
-    root: &Path,
-    config: &Config,
-    force: bool,
-    walk: Walk,
-) -> Result<Stats> {
+fn update(conn: &mut Connection, root: &Path, config: &Config, walk: Walk) -> Result<Stats> {
     let Walk { data_version, scan } = walk;
     // One read transaction, so that a rebuild by another process cannot come in between.
     let snapshot = conn.transaction()?;
-    let plan = Plan::new(&snapshot, config, force, &scan)?;
+    let plan = if has_current_tables(&snapshot, config)? {
+        Some(Plan::new(&snapshot, &scan)?)
+    } else {
+        None
+    };
     snapshot.commit()?;
-    if plan.is_empty() {
+    if plan.as_ref().is_some_and(Plan::is_empty) {
         try_set_refreshed_at(conn, scan.started_ns)?;
         return Ok(Stats {
             changed: 0,
@@ -158,21 +226,18 @@ fn update(
         });
     }
 
-    let transaction = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| match error.sqlite_error_code() {
-            Some(ErrorCode::DatabaseBusy) => {
-                Error::Index("another fzk process is updating the index".to_string())
-            }
-            _ => Error::Sql(error),
-        })?;
-    let stats = if self::data_version(&transaction)? == data_version {
-        plan.apply(&transaction, root, config, scan.started_ns)?
-    } else {
-        // Another process has committed, and it may have seen newer files than `scan` did.
-        let scan = vault::scan(root, config)?;
-        let plan = Plan::new(&transaction, config, force, &scan)?;
-        plan.apply(&transaction, root, config, scan.started_ns)?
+    let transaction = write_transaction(conn)?;
+    let stats = match plan {
+        Some(plan) if self::data_version(&transaction)? == data_version => {
+            plan.apply(&transaction, root, config, scan.started_ns)?
+        }
+        // Another process has committed, and it may have used another configuration or seen
+        // newer files than `scan` did.
+        _ if !has_current_tables(&transaction, config)? => rebuild(&transaction, root, config)?,
+        _ => {
+            let scan = vault::scan(root, config)?;
+            Plan::new(&transaction, &scan)?.apply(&transaction, root, config, scan.started_ns)?
+        }
     };
     transaction.commit()?;
     Ok(stats)
@@ -199,9 +264,8 @@ fn set_refreshed_at(conn: &Connection, started_ns: i64) -> Result<()> {
     Ok(())
 }
 
-/// What makes the index match a scan.
+/// What makes a current index match a scan.
 struct Plan<'a> {
-    rebuild: bool,
     /// Ids of the removed files and of the old versions of changed files.
     stale_ids: Vec<i64>,
     removed: usize,
@@ -215,27 +279,13 @@ struct FileToIndex<'a> {
 }
 
 impl<'a> Plan<'a> {
-    fn new(conn: &Connection, config: &Config, force: bool, scan: &'a Scan) -> Result<Plan<'a>> {
-        if force || !has_current_tables(conn, config)? {
-            let files = scan.entries.iter().map(|entry| FileToIndex {
-                entry,
-                was_indexed: false,
-            });
-            return Ok(Plan {
-                rebuild: true,
-                stale_ids: Vec::new(),
-                removed: 0,
-                files: files.collect(),
-            });
-        }
-
+    fn new(conn: &Connection, scan: &'a Scan) -> Result<Plan<'a>> {
         let mut unindexed: HashMap<&str, &Entry> = scan
             .entries
             .iter()
             .map(|entry| (entry.path.as_str(), entry))
             .collect();
         let mut plan = Plan {
-            rebuild: false,
             stale_ids: Vec::new(),
             removed: 0,
             files: Vec::new(),
@@ -275,7 +325,7 @@ impl<'a> Plan<'a> {
     }
 
     fn is_empty(&self) -> bool {
-        !self.rebuild && self.stale_ids.is_empty() && self.files.is_empty()
+        self.stale_ids.is_empty() && self.files.is_empty()
     }
 
     /// Must run in a write transaction, which the caller commits only on success.
@@ -286,17 +336,11 @@ impl<'a> Plan<'a> {
         config: &Config,
         started_ns: i64,
     ) -> Result<Stats> {
-        if self.rebuild {
-            drop_tables(conn)?;
-            db::create_tables(conn, config)?;
-        } else {
-            delete_files(conn, &self.stale_ids)?;
-        }
-
+        delete_files(conn, &self.stale_ids)?;
         let mut stats = Stats {
             changed: 0,
             removed: self.removed,
-            rebuilt: self.rebuild,
+            rebuilt: false,
         };
         let insert_file = insert_file_sql(config);
         parallel::for_each(
@@ -315,10 +359,6 @@ impl<'a> Plan<'a> {
             },
         )?;
 
-        if self.rebuild {
-            db::create_indexes(conn)?;
-            db::mark_current(conn, config)?;
-        }
         set_refreshed_at(conn, started_ns)?;
         Ok(stats)
     }
@@ -579,8 +619,8 @@ mod tests {
         }
 
         /// The second half of a refresh.
-        fn finish(&self, conn: &mut Connection, walk: Walk, config: &str, force: bool) -> Stats {
-            update(conn, &self.0, &parse(config), force, walk).unwrap()
+        fn finish(&self, conn: &mut Connection, walk: Walk, config: &str) -> Stats {
+            update(conn, &self.0, &parse(config), walk).unwrap()
         }
 
         /// Checks that the index has the content of a fresh build.
@@ -993,7 +1033,7 @@ mod tests {
 
         let mut walk = Walk::start(&conn, &vault.0, &parse(CONFIG)).unwrap();
         walk.scan.started_ns += 700 * NS_PER_SECOND;
-        let stats = vault.finish(&mut conn, walk, CONFIG, false);
+        let stats = vault.finish(&mut conn, walk, CONFIG);
         assert_eq!(stats, self::stats(1, 0, false));
         assert_eq!(rechecked(&conn), [""; 0]);
         assert_eq!(vault.refresh(CONFIG).1, NOTHING_CHANGED);
@@ -1008,10 +1048,7 @@ mod tests {
         vault.write_at("notes/a.md", "[[b]]\n", OLD * 2);
         let (mut conn, walk) = vault.walk(CONFIG);
         vault.write_at("notes/a.md", "[[b]] [[c]]\n", OLD * 3);
-        assert_eq!(
-            vault.finish(&mut conn, walk, CONFIG, false),
-            stats(1, 0, false)
-        );
+        assert_eq!(vault.finish(&mut conn, walk, CONFIG), stats(1, 0, false));
         let sql = "SELECT mtime_ns, size, recheck FROM file WHERE path = 'notes/a.md'";
         let scanned = format!("{}|6|0", (OLD * 2).as_nanos());
         assert_eq!(rows(&conn, sql), [scanned]);
@@ -1038,7 +1075,7 @@ mod tests {
         fs::remove_dir(vault.0.join("gone")).unwrap();
         vault.write("gone", "");
 
-        let stats = vault.finish(&mut conn, walk, CONFIG, false);
+        let stats = vault.finish(&mut conn, walk, CONFIG);
         assert_eq!(stats, self::stats(1, 2, false));
         vault.remove("gone");
         vault.assert_like_fresh(&conn, CONFIG, "vanished files");
@@ -1185,22 +1222,66 @@ mod tests {
 
     #[test]
     fn walk_from_before_another_commit_is_not_applied() {
+        let vault = TempVault::sample();
+        vault.refresh(CONFIG);
+        vault.write("notes/a.md", "[[b]] first");
+        vault.write("notes/deleted.md", "");
+        let (mut waiting, walk) = vault.walk(CONFIG);
+
+        vault.write("notes/a.md", "[[c]] second");
+        vault.write("notes/added.md", "[[a]]");
+        vault.remove("notes/deleted.md");
+        assert_eq!(vault.refresh(CONFIG).1, stats(2, 0, false));
+
+        let stats = vault.finish(&mut waiting, walk, CONFIG);
+        assert_eq!(stats, NOTHING_CHANGED);
+        vault.assert_like_fresh(&waiting, CONFIG, "stale walk");
+    }
+
+    #[test]
+    fn rebuild_that_waits_for_the_lock_uses_the_index_built_meanwhile() {
         for force in [false, true] {
             let vault = TempVault::sample();
-            vault.refresh(CONFIG);
-            vault.write("notes/a.md", "[[b]] first");
-            vault.write("notes/deleted.md", "");
-            let (mut waiting, walk) = vault.walk(CONFIG);
-
-            vault.write("notes/a.md", "[[c]] second");
-            vault.write("notes/added.md", "[[a]]");
-            vault.remove("notes/deleted.md");
-            assert_eq!(vault.refresh(CONFIG).1, stats(2, 0, false));
-
-            let stats = vault.finish(&mut waiting, walk, CONFIG, force);
-            assert_eq!(stats, self::stats(if force { 6 } else { 0 }, 0, force));
-            vault.assert_like_fresh(&waiting, CONFIG, "stale walk");
+            let writer = db::open(&vault.0).unwrap();
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            thread::scope(|scope| {
+                let waiting = scope.spawn(|| refresh(&vault.0, &parse(CONFIG), force).unwrap());
+                // Enough to reach the lock. When it is not, the test still passes.
+                thread::sleep(Duration::from_millis(300));
+                assert!(!waiting.is_finished());
+                rebuild(&writer, &vault.0, &parse(CONFIG)).unwrap();
+                vault.write("notes/a.md", "[[c]] later");
+                writer.execute_batch("COMMIT").unwrap();
+                let (conn, stats) = waiting.join().unwrap();
+                let expected = if force {
+                    self::stats(5, 0, true)
+                } else {
+                    self::stats(1, 0, false)
+                };
+                assert_eq!(stats, expected);
+                vault.assert_like_fresh(&conn, CONFIG, "after waiting");
+            });
         }
+    }
+
+    /// More files than a job, the channel, and the workers hold together.
+    #[test]
+    fn rebuild_reads_every_file_of_a_large_folder() {
+        const NOTES: usize = 12_000;
+        let vault = TempVault::empty();
+        fs::create_dir(vault.0.join("notes")).unwrap();
+        for number in 0..NOTES {
+            let content = format!("---\ntags: [x]\n---\n[[{}]]\n", (number + 1) % NOTES);
+            fs::write(vault.0.join(format!("notes/{number}.md")), content).unwrap();
+        }
+        let (conn, stats) = vault.refresh(CONFIG);
+        assert_eq!(stats, self::stats(NOTES, 0, true));
+        let resolved = "SELECT count(DISTINCT n.id) FROM file n
+             JOIN list_item i ON i.note = n.id
+             JOIN link l ON l.src = n.id
+             JOIN file t ON t.key = l.target
+             WHERE CAST(t.key AS INTEGER) = (CAST(n.key AS INTEGER) + 1) % 12000";
+        assert_eq!(rows(&conn, resolved), [NOTES.to_string()]);
     }
 
     #[test]
@@ -1209,7 +1290,7 @@ mod tests {
         let (mut waiting, walk) = vault.walk(CONFIG);
         vault.write("notes/b.md", "edited");
         vault.refresh(CONFIG);
-        let stats = vault.finish(&mut waiting, walk, CONFIG, false);
+        let stats = vault.finish(&mut waiting, walk, CONFIG);
         assert_eq!(stats, NOTHING_CHANGED);
         vault.assert_like_fresh(&waiting, CONFIG, "new vault");
     }
@@ -1220,7 +1301,7 @@ mod tests {
         vault.refresh(CONFIG);
         let (mut waiting, walk) = vault.walk(CONFIG);
         vault.refresh("");
-        let stats = vault.finish(&mut waiting, walk, CONFIG, false);
+        let stats = vault.finish(&mut waiting, walk, CONFIG);
         assert_eq!(stats, self::stats(5, 0, true));
         vault.assert_like_fresh(&waiting, CONFIG, "other configuration");
     }
@@ -1291,7 +1372,7 @@ mod tests {
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         let (mut conn, walk) = vault.walk(CONFIG);
         conn.busy_timeout(Duration::from_millis(20)).unwrap();
-        let error = update(&mut conn, &vault.0, &parse(CONFIG), false, walk).unwrap_err();
+        let error = update(&mut conn, &vault.0, &parse(CONFIG), walk).unwrap_err();
         assert!(matches!(error, Error::Index(_)));
         assert_eq!(
             error.to_string(),
