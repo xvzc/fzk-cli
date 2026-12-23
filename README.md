@@ -10,6 +10,22 @@ zk resolves links with a quadratic algorithm, so a full index of 100,000 notes d
 finish in 77 minutes. A prototype that resolves links through a hash map indexed the
 same notes in under 4 seconds. fzk keeps only the features the vault needs.
 
+## Installation
+
+`fzk` builds from source, so it needs Rust and a C compiler for the bundled SQLite:
+
+```bash
+cargo install fzk-cli
+```
+
+To install the latest commit instead:
+
+```bash
+cargo install --git https://github.com/xvzc/fzk-cli
+```
+
+It is developed and tested on macOS. Windows is untested.
+
 ## Commands
 
 | Command | Purpose |
@@ -231,3 +247,10 @@ The scale benchmark generates a temporary vault and times the release binary:
 ```bash
 FZK_SCALE=100000 devenv shell -- cargo nextest run --release --run-ignored only --no-capture
 ```
+
+To release, set the new version in `Cargo.toml`, commit it, and push a matching tag such
+as `v0.1.0`. GitHub Actions runs the tests on Linux and publishes to crates.io.
+
+## License
+
+[MIT](LICENSE)
