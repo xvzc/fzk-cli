@@ -35,9 +35,23 @@ It is developed and tested on macOS. Windows is untested.
 | `fzk tags` | Print each tag with its note count |
 | `fzk check` | Check vault rules; exits with 1 when it finds errors |
 
-The vault root is the nearest parent folder with `fzk.toml`, or else the nearest one
-with `.git`. Every `.md` file in it is a note unless `exclude` lists it. Hidden files
-and folders and symbolic links are skipped. `.gitignore` is not read.
+The vault root is the current folder or its nearest parent with `fzk.toml`, or else the
+nearest one with `.git`, unless you [name the vault](#vault-selection). Every `.md` file
+in it is a note unless `exclude` lists it. Hidden files and folders and symbolic links
+are skipped. `.gitignore` is not read.
+
+### Vault Selection
+
+To use a vault from any folder, name its root with `-C`, before or after the command
+name:
+
+```bash
+fzk -C ~/second-brain list
+```
+
+The folder must itself have `fzk.toml` or `.git`; its parent folders are not searched.
+
+### Exit Codes
 
 Exit codes are 0 for success, 1 when `fzk check` finds errors, and 2 for any other
 failure. Warnings do not fail.
@@ -49,6 +63,15 @@ failure. Warnings do not fail.
   relative to the vault root.
 - `--no-refresh` skips the check for changed files and prints the index age to stderr.
   `fzk tags` takes it too.
+
+### Tag Options
+
+`fzk tags --query <condition>` counts only the notes that match. It takes the condition
+of a query, without `order by` and `limit`:
+
+```bash
+fzk tags --query "path like 'para/*'"
+```
 
 ### Query Syntax
 

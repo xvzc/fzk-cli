@@ -1024,6 +1024,89 @@ fn walk_and_root_follow_the_rules() {
 }
 
 #[test]
+fn vault_dir_can_be_named() {
+    let outside = Vault::empty("named-outside");
+    let one = vault_with("named-one", &[("fzk.toml", ""), ("sub/one.md", "")]);
+    let two = vault_with("named-two", &[("fzk.toml", ""), ("two.md", "")]);
+    let git = vault_with("named-git", &[(".git/HEAD", ""), ("git.md", "")]);
+    let one_dir = one.0.to_str().unwrap();
+    let relative = format!("../{}", one.0.file_name().unwrap().to_str().unwrap());
+
+    let cases: [(&Vault, &[&str], &str); 5] = [
+        (&outside, &["-C", one_dir, "list"], "sub/one.md\n"),
+        (&outside, &["list", "-C", one_dir], "sub/one.md\n"),
+        (&outside, &["-C", &relative, "list"], "sub/one.md\n"),
+        (
+            &outside,
+            &["-C", git.0.to_str().unwrap(), "list"],
+            "git.md\n",
+        ),
+        // The option wins over the current folder.
+        (&two, &["-C", one_dir, "list"], "sub/one.md\n"),
+    ];
+    for (cwd, args, expected) in cases {
+        assert_eq!(stdout_of(cwd, args), expected, "{args:?}");
+    }
+
+    // A folder inside a vault is not its root, and there is no fallback to the current folder.
+    let sub = format!("{one_dir}/sub");
+    let stderr = assert_failure(&two, &["-C", &sub, "list"]);
+    assert!(
+        stderr.contains(&format!("{sub} is not a vault root")),
+        "{stderr}"
+    );
+    let missing = format!("{one_dir}/missing");
+    let stderr = assert_failure(&two, &["-C", &missing, "list"]);
+    assert!(stderr.contains(&missing), "{stderr}");
+    assert!(!one.0.join("sub/.fzk").exists());
+    assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 0);
+}
+
+#[test]
+fn tags_count_only_matching_notes() {
+    let vault = vault_for_queries("tag-queries");
+    let all =
+        "status/archived\t1\ntopic/go\t1\ntopic/go/std\t1\ntopic/infra/aws\t1\ntopic/nix\t1\n";
+    assert_eq!(stdout_of(&vault, &["tags"]), all);
+    for (query, expected) in [
+        ("", all),
+        ("path like '*'", all),
+        ("path like 'zettel/*'", "topic/nix\t1\n"),
+        // The other tags of a matching note count too.
+        (
+            "fm.tags has 'topic/go'",
+            "status/archived\t1\ntopic/go\t1\n",
+        ),
+        (
+            "path like 'para/*' and not fm.count = 1",
+            "topic/go/std\t1\ntopic/infra/aws\t1\n",
+        ),
+        (
+            "linked_by('beta') or fm.count = 1",
+            "status/archived\t1\ntopic/go\t1\n",
+        ),
+        ("path like 'none/*'", ""),
+    ] {
+        assert_eq!(
+            stdout_of(&vault, &["tags", "--query", query]),
+            expected,
+            "{query}"
+        );
+    }
+    for query in [
+        "order by path",
+        "limit 1",
+        "fm.count = 1 order by path",
+        "fm.count = 1 limit 1",
+        "fm.count = 1 orphan()",
+        "fm.unknown = 'a'",
+        "links_to('nobody')",
+    ] {
+        assert_failure(&vault, &["tags", "--query", query]);
+    }
+}
+
+#[test]
 fn usage_errors_exit_with_2() {
     let vault = vault_with("usage", &[("fzk.toml", "")]);
     for args in [

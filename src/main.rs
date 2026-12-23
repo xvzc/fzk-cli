@@ -18,12 +18,13 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-use rusqlite::Connection;
+use rusqlite::{Connection, Rows};
 
 use crate::check::Severity;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::output::Format;
+use crate::query::{Compiled, QueryError};
 
 const EXIT_FINDINGS: u8 = 1;
 const EXIT_FAILURE: u8 = 2;
@@ -32,6 +33,9 @@ const EXIT_FAILURE: u8 = 2;
 #[derive(Parser)]
 #[command(name = "fzk", version, disable_help_subcommand = true)]
 struct Cli {
+    /// Use the vault whose root is DIR, not the one that holds the current folder
+    #[arg(short = 'C', value_name = "DIR", global = true)]
+    vault_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -58,6 +62,9 @@ enum Command {
     },
     /// Print each tag with its note count
     Tags {
+        /// Count only the notes that match this condition; without it, every note counts
+        #[arg(long)]
+        query: Option<String>,
         /// Skip the check for changed files and print the index age to stderr
         #[arg(long)]
         no_refresh: bool,
@@ -68,7 +75,7 @@ enum Command {
 
 fn main() -> ExitCode {
     let result = match Cli::try_parse() {
-        Ok(cli) => run(cli.command),
+        Ok(cli) => run(cli),
         Err(usage) if usage.use_stderr() => {
             // Nothing is left to do when stderr is closed.
             let _ = usage.print();
@@ -84,16 +91,18 @@ fn main() -> ExitCode {
     })
 }
 
-fn run(command: Command) -> Result<ExitCode> {
-    let vault = Vault::find()?;
-    match command {
+fn run(cli: Cli) -> Result<ExitCode> {
+    let vault = Vault::open(cli.vault_dir)?;
+    match cli.command {
         Command::Index { force } => update_index(&vault, force)?,
         Command::List {
             query,
             format,
             no_refresh,
         } => list_notes(&vault, query.as_deref().unwrap_or(""), format, no_refresh)?,
-        Command::Tags { no_refresh } => list_tags(&vault, no_refresh)?,
+        Command::Tags { query, no_refresh } => {
+            list_tags(&vault, query.as_deref().unwrap_or(""), no_refresh)?;
+        }
         Command::Check => return check_vault(&vault),
     }
     Ok(ExitCode::SUCCESS)
@@ -105,13 +114,18 @@ struct Vault {
 }
 
 impl Vault {
-    /// The vault that holds the current directory.
-    fn find() -> Result<Vault> {
-        let current_dir = env::current_dir().map_err(|source| Error::Io {
-            path: PathBuf::from("."),
-            source,
-        })?;
-        let root = vault::find_root(&current_dir)?;
+    /// The vault whose root is `dir`, or else the one that holds the current directory.
+    fn open(dir: Option<PathBuf>) -> Result<Vault> {
+        let root = if let Some(dir) = dir {
+            vault::check_root(&dir)?;
+            dir
+        } else {
+            let current_dir = env::current_dir().map_err(|source| Error::Io {
+                path: PathBuf::from("."),
+                source,
+            })?;
+            vault::find_root(&current_dir)?
+        };
         let config = Config::load(&root)?;
         Ok(Vault { root, config })
     }
@@ -155,33 +169,48 @@ fn update_index(vault: &Vault, force: bool) -> Result<()> {
 }
 
 fn list_notes(vault: &Vault, query: &str, format: Format, no_refresh: bool) -> Result<()> {
+    run_query(
+        vault,
+        query,
+        no_refresh,
+        |source| query::compile(&query::parse(source)?, &vault.config),
+        |rows| output::to_stdout(|out| output::write_notes(out, rows, format)),
+    )
+}
+
+fn list_tags(vault: &Vault, query: &str, no_refresh: bool) -> Result<()> {
+    run_query(
+        vault,
+        query,
+        no_refresh,
+        |source| {
+            let filter = query::parse_condition(source)?;
+            query::compile_tag_counts(filter.as_ref(), &vault.config)
+        },
+        |rows| output::to_stdout(|out| output::write_tags(out, rows)),
+    )
+}
+
+/// `compile` gets the NFC form of `query`.
+fn run_query(
+    vault: &Vault,
+    query: &str,
+    no_refresh: bool,
+    compile: impl FnOnce(&str) -> std::result::Result<Compiled, QueryError>,
+    write: impl FnOnce(Rows) -> Result<()>,
+) -> Result<()> {
     let source = text::nfc(query);
     let query_error = |error| Error::Query {
-        source: source.clone(),
+        source: source.to_string(),
         error,
     };
     // Before the refresh, so that a mistake in the query fails at once.
-    let compiled = query::parse(&source)
-        .and_then(|query| query::compile(&query, &vault.config))
-        .map_err(query_error)?;
+    let compiled = compile(&source).map_err(query_error)?;
 
     vault.read_index(no_refresh, |conn| {
         compiled.check_names(conn)?.map_err(query_error)?;
         let mut statement = conn.prepare(&compiled.sql)?;
-        let rows = statement.query(rusqlite::params_from_iter(&compiled.params))?;
-        output::to_stdout(|out| output::write_notes(out, rows, format))
-    })
-}
-
-fn list_tags(vault: &Vault, no_refresh: bool) -> Result<()> {
-    let tags_field = vault.config.field_index("tags").map(|index| index as i64);
-    vault.read_index(no_refresh, |conn| {
-        // Each note has a tag at most once in `list_item`.
-        let mut statement = conn.prepare(
-            "SELECT value, count(*) FROM list_item WHERE field = ? GROUP BY value ORDER BY value",
-        )?;
-        let rows = statement.query([tags_field])?;
-        output::to_stdout(|out| output::write_tags(out, rows))
+        write(statement.query(rusqlite::params_from_iter(&compiled.params))?)
     })
 }
 

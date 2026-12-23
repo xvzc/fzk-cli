@@ -46,17 +46,12 @@ pub struct Scan {
 /// The nearest ancestor of `cwd` (or `cwd` itself) with `fzk.toml`, or else the nearest one
 /// with `.git`. `cwd` must be absolute.
 pub fn find_root(cwd: &Path) -> Result<PathBuf> {
-    let has = |dir: &Path, marker: &str| {
-        let path = dir.join(marker);
-        path.try_exists()
-            .map_err(|source| Error::Io { path, source })
-    };
     let mut git_root = None;
     for dir in cwd.ancestors() {
-        if has(dir, "fzk.toml")? {
+        if has_marker(dir, "fzk.toml")? {
             return Ok(dir.to_path_buf());
         }
-        if git_root.is_none() && has(dir, ".git")? {
+        if git_root.is_none() && has_marker(dir, ".git")? {
             git_root = Some(dir);
         }
     }
@@ -66,6 +61,28 @@ pub fn find_root(cwd: &Path) -> Result<PathBuf> {
             cwd.display()
         ))
     })
+}
+
+/// Fails unless `dir` itself has `fzk.toml` or `.git`, so that a mistyped path does not get an
+/// index.
+pub fn check_root(dir: &Path) -> Result<()> {
+    fs::metadata(dir).map_err(|source| Error::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    if has_marker(dir, "fzk.toml")? || has_marker(dir, ".git")? {
+        return Ok(());
+    }
+    Err(Error::Config(format!(
+        "{} is not a vault root: it has no fzk.toml or .git",
+        dir.display()
+    )))
+}
+
+fn has_marker(dir: &Path, marker: &str) -> Result<bool> {
+    let path = dir.join(marker);
+    path.try_exists()
+        .map_err(|source| Error::Io { path, source })
 }
 
 /// Lists the files of the vault, sorted by path.

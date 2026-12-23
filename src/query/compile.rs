@@ -65,25 +65,40 @@ impl Compiled {
 pub fn compile(q: &Query, config: &Config) -> std::result::Result<Compiled, QueryError> {
     let mut compiler = Compiler {
         config,
-        sql: "SELECT n.path, n.fm FROM file n WHERE n.kind = 0".to_string(),
+        sql: "SELECT n.path, n.fm".to_string(),
         params: Vec::new(),
         names: Vec::new(),
     };
-    if let Some(filter) = &q.filter {
-        compiler.push(" AND (");
-        compiler.expr(filter)?;
-        compiler.push(")");
-    }
+    compiler.matching_notes(q.filter.as_ref())?;
     compiler.order_by(&q.order)?;
     if let Some(limit) = q.limit {
         compiler.push(" LIMIT ");
         compiler.bind(Value::Integer(limit.into()));
     }
-    Ok(Compiled {
-        sql: compiler.sql,
-        params: compiler.params,
-        names: compiler.names,
-    })
+    Ok(compiler.finish())
+}
+
+/// The query selects each tag of the matching notes and the number of those notes, by tag.
+pub fn compile_tag_counts(
+    filter: Option<&Expr>,
+    config: &Config,
+) -> std::result::Result<Compiled, QueryError> {
+    let tags_field = config.field_index("tags").map(|index| index as i64);
+    let mut compiler = Compiler {
+        config,
+        // Each note has a tag at most once in `list_item`.
+        sql: "SELECT value, count(*) FROM list_item WHERE field = ".to_string(),
+        params: Vec::new(),
+        names: Vec::new(),
+    };
+    compiler.bind(tags_field.into());
+    if filter.is_some() {
+        compiler.push(" AND note IN (SELECT n.id");
+        compiler.matching_notes(filter)?;
+        compiler.push(")");
+    }
+    compiler.push(" GROUP BY value ORDER BY value");
+    Ok(compiler.finish())
 }
 
 fn error(message: impl Into<String>, span: &Range<usize>) -> QueryError {
@@ -168,6 +183,25 @@ struct Compiler<'c> {
 impl<'c> Compiler<'c> {
     fn push(&mut self, sql: &str) {
         self.sql.push_str(sql);
+    }
+
+    fn finish(self) -> Compiled {
+        Compiled {
+            sql: self.sql,
+            params: self.params,
+            names: self.names,
+        }
+    }
+
+    /// The `FROM` and `WHERE` of the matching notes, as `n`.
+    fn matching_notes(&mut self, filter: Option<&Expr>) -> std::result::Result<(), QueryError> {
+        self.push(" FROM file n WHERE n.kind = 0");
+        if let Some(filter) = filter {
+            self.push(" AND (");
+            self.expr(filter)?;
+            self.push(")");
+        }
+        Ok(())
     }
 
     fn bind(&mut self, value: Value) {
@@ -1292,7 +1326,7 @@ mod tests {
     }
 
     #[test]
-    fn links_count_only_from_notes_and_by_name() {
+    fn links_count_only_matching_notes_and_by_name() {
         let vault = Vault::new();
         let a = vault.note("a.md", &[]);
         let b = vault.note("b.md", &[]);

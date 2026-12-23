@@ -108,15 +108,23 @@ pub enum LiteralValue {
 
 /// `src` must be NFC.
 pub fn parse(src: &str) -> std::result::Result<Query, QueryError> {
+    parser(src)?.query()
+}
+
+/// Parses a query that has at most a condition: no `order by` or `limit`. `src` must be NFC.
+pub fn parse_condition(src: &str) -> std::result::Result<Option<Expr>, QueryError> {
+    parser(src)?.condition_only()
+}
+
+fn parser(src: &str) -> std::result::Result<Parser<'_>, QueryError> {
     let mut lexer = Lexer { src, position: 0 };
     let token = lexer.next_token()?;
-    let parser = Parser {
+    Ok(Parser {
         lexer,
         token,
         terms: 0,
         nesting: 0,
-    };
-    parser.query()
+    })
 }
 
 fn error(message: impl Into<String>, span: Range<usize>) -> QueryError {
@@ -296,13 +304,33 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
+    fn filter(&mut self) -> std::result::Result<Option<Expr>, QueryError> {
+        if self.token.kind == TokenKind::End || self.at_clause() {
+            return Ok(None);
+        }
+        self.or().map(Some)
+    }
+
+    fn at_clause(&self) -> bool {
+        self.at_word("order") || self.at_word("limit")
+    }
+
+    fn condition_only(mut self) -> std::result::Result<Option<Expr>, QueryError> {
+        let filter = self.filter()?;
+        if self.at_clause() {
+            return Err(error(
+                "only a condition is allowed, not `order by` or `limit`,",
+                self.token.span.clone(),
+            ));
+        }
+        if self.token.kind != TokenKind::End {
+            return Err(self.expected("`and`, `or`, or end of query"));
+        }
+        Ok(filter)
+    }
+
     fn query(mut self) -> std::result::Result<Query, QueryError> {
-        let starts_with_clause = self.at_word("order") || self.at_word("limit");
-        let filter = if self.token.kind == TokenKind::End || starts_with_clause {
-            None
-        } else {
-            Some(self.or()?)
-        };
+        let filter = self.filter()?;
         let mut expected = if filter.is_some() {
             "`and`, `or`, `order by`, `limit`, or end of query"
         } else {
